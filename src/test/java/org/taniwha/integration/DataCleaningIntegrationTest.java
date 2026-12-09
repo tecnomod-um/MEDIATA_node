@@ -32,10 +32,18 @@ import static org.mockito.Mockito.mock;
 @TestPropertySource(properties = {
     "jwt.secret=test-secret-key-must-be-256-bits-or-more-for-security-purposes",
     "jwt.expiration=3600000",
-    "app.path=/tmp/taniwha-integration-test",
     "spring.main.allow-bean-definition-overriding=true"
 })
 class DataCleaningIntegrationTest {
+    private static final Path APP_PATH = createAppPath();
+    private static Path createAppPath() {
+        try { return Files.createTempDirectory("taniwha-cleaning-integration-"); }
+        catch (IOException failure) { throw new java.io.UncheckedIOException(failure); }
+    }
+    @org.springframework.test.context.DynamicPropertySource
+    static void applicationPath(org.springframework.test.context.DynamicPropertyRegistry properties) {
+        properties.add("app.path", APP_PATH::toString);
+    }
 
     @TestConfiguration
     static class TestConfig {
@@ -66,7 +74,7 @@ class DataCleaningIntegrationTest {
 
     @BeforeEach
     void setUp() throws IOException {
-        Path appPath = Path.of("/tmp/taniwha-integration-test");
+        Path appPath = APP_PATH;
         Files.createDirectories(appPath);
         
         datasetsDir = appPath.resolve("datasets");
@@ -346,6 +354,9 @@ class DataCleaningIntegrationTest {
             3,Item Three,
             ,,
             5,Item Five,500
+            6,Item Six,600
+            7,Item Seven,700
+            1,Item One,100
         """;
         
         Path testFile = datasetsDir.resolve("quality.csv");
@@ -364,6 +375,7 @@ class DataCleaningIntegrationTest {
         // Step 3: Verify quality improved
         Path cleanedFile = datasetsDir.resolve("quality.csv");
         assertThat(cleanedFile).exists();
+        assertThat(Files.readAllLines(cleanedFile)).hasSize(7);
     }
 
     @Test

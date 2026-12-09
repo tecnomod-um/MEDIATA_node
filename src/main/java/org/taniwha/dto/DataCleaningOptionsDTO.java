@@ -90,6 +90,8 @@ public class DataCleaningOptionsDTO {
     private String mergedColumnName;
     
     // Data validation and filtering
+    private boolean filterRows;
+    private RowFilterOptionsDTO rowFilter;
     private boolean removeRowsWithPattern;
     private String rowFilterPattern; // regex pattern
     private String rowFilterColumn;

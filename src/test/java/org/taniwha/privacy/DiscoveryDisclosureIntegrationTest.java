@@ -176,7 +176,7 @@ class DiscoveryDisclosureIntegrationTest {
         FileFilters request = new FileFilters(); request.setFileName("cohort.csv"); request.setFilters(less(31));
         blocked(analytics.filterMultipleFilesByName(List.of(request)).get(0));
     }
-    @Test void asynchronousProfilingSharesHistoryAndOpensStableReplacements() throws Exception {
+    @Test void asynchronousProfilingSharesHistoryAndBlocksUntrackedReplacements() throws Exception {
         initialise(csv());
         analytics.filterDataByName("cohort.csv", less(32));
         String jobId = jobs.createJob();
@@ -192,9 +192,8 @@ class DiscoveryDisclosureIntegrationTest {
         jobs.getJob(changedJob).getFuture().get(10, java.util.concurrent.TimeUnit.SECONDS);
         assertThat(jobs.getJob(changedJob).getState()).isEqualTo(ProcessingStatusDTO.State.DONE);
         assertThat(jobs.getJob(changedJob).getResults()).singleElement().satisfies(response -> {
-            assertThat(response.getDisclosurePolicyVersion()).isEqualTo(4);
-            assertThat(response.getContinuousFeatures()).singleElement()
-                    .satisfies(feature -> assertThat(feature.getCount()).isEqualTo(25));
+            assertThat(response.isDisclosureWithheld()).isTrue();
+            assertThat(response.getContinuousFeatures()).isEmpty();
         });
     }
     @Test void absentAndSmallCohortsHaveTheSameWithheldPayload() throws Exception {

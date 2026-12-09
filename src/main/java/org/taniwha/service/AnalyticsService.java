@@ -614,8 +614,7 @@ public class AnalyticsService {
             Path path = Paths.get(fileService.getDatasetFilePath(fileName));
             logger.info("Discovery profiling started for dataset {}", path.getFileName());
             DiscoveryProfileScope scope = DiscoveryProfileScope.forFilters(filters);
-            DisclosureObservation observation = scope == DiscoveryProfileScope.WHOLE_DATASET
-                    ? new DisclosureObservation(null) : disclosure.begin(path);
+            DisclosureObservation observation = disclosure.begin(path);
             DiscoveryAccumulator buffer = new DiscoveryAccumulator();
             long[] scanned = {0};
             dataProcessingService.streamRows(path, row -> {
@@ -634,6 +633,7 @@ public class AnalyticsService {
                 completeProfile(buffer, response, observation, scope, overrides);
             }
             if (scope == DiscoveryProfileScope.WHOLE_DATASET) {
+                disclosure.recordWholeDataset(observation);
                 logger.info("Discovery whole-dataset profile completed: dataset={} rows={}", path.getFileName(), buffer.rows);
                 return disclosure.releaseWholeDataset(response);
             }

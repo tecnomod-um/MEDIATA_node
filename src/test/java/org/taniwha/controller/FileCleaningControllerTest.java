@@ -57,6 +57,72 @@ class FileCleaningControllerTest {
     }
 
     @Test
+    void validationDeserializesTypedRowFiltersAndReportsSupport() throws Exception {
+        when(dataCleaningService.validateCleaning(any(),anyString(),any()))
+                .thenReturn(new CleaningValidationResponseDTO(true,3,2,1,true));
+        mvc.perform(post("/api/files/clean/validate").param("category","DATASETS").param("name","cohort.csv")
+                        .contentType(MediaType.APPLICATION_JSON).content("""
+                        {"filterRows":true,"rowFilter":{"action":"REMOVE","match":"ALL","invalidPolicy":"FAIL",
+                        "rules":[{"column":"Age","type":"DECIMAL","operator":"LT","values":["17.000000000000000001"]}]}}
+                        """))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.rowFilterApplied").value(true))
+                .andExpect(jsonPath("$.retainedCohortPolicyVersion").value(1));
+        var captured=org.mockito.ArgumentCaptor.forClass(DataCleaningOptionsDTO.class);
+        verify(dataCleaningService).validateCleaning(eq(FileCategory.DATASETS),eq("cohort.csv"),captured.capture());
+        org.assertj.core.api.Assertions.assertThat(captured.getValue().isFilterRows()).isTrue();
+        org.assertj.core.api.Assertions.assertThat(captured.getValue().getRowFilter().rules().get(0).values())
+                .containsExactly("17.000000000000000001");
+    }
+
+    @Test
+    void protectedCleaningReturnsPolicyErrorWithoutPublishingTheSmallCohortCount() throws Exception {
+        mvc=MockMvcBuilders.standaloneSetup(new FileCleaningController(dataCleaningService,cleaningJobs))
+                .setControllerAdvice(new org.taniwha.exception.GlobalExceptionHandler(mock(org.taniwha.service.ErrorLoggingService.class))).build();
+        when(dataCleaningService.validateCleaning(any(),anyString(),any()))
+                .thenThrow(new org.taniwha.privacy.CleaningDisclosureBlockedException());
+        mvc.perform(post("/api/files/clean/validate").param("category","DATASETS").param("name","cohort.csv")
+                        .contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isUnprocessableEntity()).andExpect(jsonPath("$.message").value("Cleaning would retain too few rows. Adjust the cleaning conditions."))
+                .andExpect(jsonPath("$.inputRows").doesNotExist()).andExpect(jsonPath("$.outputRows").doesNotExist());
+    }
+
+    @Test
+    void invalidFilterOptionsAreClientErrorsRatherThanServerFailures() throws Exception {
+        when(dataCleaningService.validateCleaning(any(),anyString(),any())).thenThrow(new IllegalArgumentException("Row filter column not found: Age"));
+        mvc.perform(post("/api/files/clean/validate").param("category","DATASETS").param("name","cohort.csv")
+                        .contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isUnprocessableEntity()).andExpect(jsonPath("$.message").value("Row filter column not found: Age"));
+    }
+
+    @Test
+    void malformedAndUnknownEnumPayloadsReturnBadRequest() throws Exception {
+        for(String body:new String[]{"{", "{\"filterRows\":true,\"rowFilter\":{\"action\":\"unknown\"}}"}) {
+            mvc.perform(post("/api/files/clean/validate").param("category","DATASETS").param("name","cohort.csv")
+                            .contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.message").value("Invalid cleaning request. Check the filter types, operators and values."));
+        }
+        verifyNoInteractions(dataCleaningService);
+    }
+
+    @Test
+    void saturatedCleaningExecutorReturnsRetryableServiceUnavailable() throws Exception {
+        doThrow(new java.util.concurrent.RejectedExecutionException()).when(dataCleaningService).startCleanJob(anyString(),any(),anyString(),any());
+        mvc.perform(post("/api/files/clean/start").param("category","DATASETS").param("name","cohort.csv")
+                        .contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.message").value("The node is busy. Please retry cleaning shortly."));
+    }
+
+    @Test
+    void missingAndInvalidFileParametersReturnBadRequest() throws Exception {
+        mvc.perform(post("/api/files/clean/validate").param("name","cohort.csv").contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post("/api/files/clean/validate").param("name","cohort.csv").param("category","unknown")
+                        .contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(dataCleaningService);
+    }
+
+    @Test
     void cleanFile_noBody_callsServiceWithNullOptions() throws Exception {
         doNothing().when(dataCleaningService).cleanInPlace(any(), any(), isNull());
 

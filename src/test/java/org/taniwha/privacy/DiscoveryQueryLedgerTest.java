@@ -46,14 +46,14 @@ class DiscoveryQueryLedgerTest {
         assertThatThrownBy(() -> release(restarted, copy, cohort(0, 11))).isInstanceOf(DiscoveryDisclosureBlockedException.class);
         assertThat(release(restarted, copy, cohort(0, 12))).isEqualTo(12);
     }
-    @Test void replacementOpensAndRestoringABeforeVersionRetainsItsHistory() throws Exception {
+    @Test void untrackedReplacementIsBlockedAndRestoringABeforeVersionRetainsItsHistory() throws Exception {
         Path file = dataset();
         var ledger = new DiscoveryQueryLedger(base.toString());
         String original = Files.readString(file);
         release(ledger, file, cohort(0, 12));
 
         Files.writeString(file, "Age\n" + "90\n".repeat(24));
-        assertThat(release(ledger, file, cohort(0, 24))).isEqualTo(24);
+        assertThatThrownBy(() -> release(ledger, file, cohort(0, 24))).isInstanceOf(DiscoveryDisclosureBlockedException.class);
 
         Files.writeString(file, original);
         assertThatThrownBy(() -> release(ledger, file, cohort(0, 11)))

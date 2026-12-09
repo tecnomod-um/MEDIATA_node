@@ -16,6 +16,30 @@ public class NumberUtil {
             throw new ParseException("Numeric value is empty", 0);
         }
 
+        String normalized = normalize(value);
+        try {
+            double parsed = Double.parseDouble(normalized);
+            if (!Double.isFinite(parsed)) throw new NumberFormatException("Non-finite value");
+            return parsed;
+        } catch (NumberFormatException e) {
+            logger.trace("Strict numeric parse failed for '{}'", value);
+            ParseException parseException = new ParseException("Invalid numeric value: " + value, 0);
+            parseException.initCause(e);
+            throw parseException;
+        }
+    }
+
+    public static java.math.BigDecimal parseDecimal(String value) throws ParseException {
+        if (value == null || value.isBlank() || value.length() > 1024)
+            throw new ParseException("Invalid decimal value", 0);
+        try {
+            return new java.math.BigDecimal(normalize(value));
+        } catch (NumberFormatException e) {
+            throw new ParseException("Invalid decimal value", 0);
+        }
+    }
+
+    private static String normalize(String value) throws ParseException {
         String normalized = value.trim()
                 .replace(" ", "")
                 .replace("_", "")
@@ -38,18 +62,7 @@ public class NumberUtil {
             normalized = normalizeSingleSeparator(normalized, '.');
         }
 
-        try {
-            double parsed = Double.parseDouble(normalized);
-            if (!Double.isFinite(parsed)) {
-                throw new NumberFormatException("Non-finite value");
-            }
-            return parsed;
-        } catch (NumberFormatException e) {
-            logger.trace("Strict numeric parse failed for '{}'", value);
-            ParseException parseException = new ParseException("Invalid numeric value: " + value, 0);
-            parseException.initCause(e);
-            throw parseException;
-        }
+        return normalized;
     }
 
     private static String normalizeSingleSeparator(String value, char separator) throws ParseException {

@@ -38,6 +38,8 @@ public class HarmonizerService {
     private final String mappedDatasetFolder;
     private final HarmonizationProcessingJobs jobs;
     private final ExecutorService parseJobExecutor;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.taniwha.service.cleaning.CleaningTransactionFence cleaningFence;
 
     public HarmonizerService(DataProcessingService dataProcessingService,
                              DataCleaningService dataCleaningService,
@@ -72,6 +74,13 @@ public class HarmonizerService {
                                          MappingSpecDTO mappingSpec,
                                          Map<String, List<String>> fileMappings,
                                          DataCleaningOptionsDTO cleanOpts){
+        try (var ignored = cleaningFence == null ? null : cleaningFence.publicAccess()) {
+            return parseFilesGuarded(jobId, mappingSpec, fileMappings, cleanOpts);
+        }
+    }
+
+    private String parseFilesGuarded(String jobId, MappingSpecDTO mappingSpec,
+                                    Map<String, List<String>> fileMappings, DataCleaningOptionsDTO cleanOpts) {
         try {
             logger.info("[parseFilesWithProgress] jobId={} fileMappings keys = {}", jobId, fileMappings.keySet());
             List<Map<String, Object>> configList = mappingSpecAdapter.toLegacyConfigs(mappingSpec);

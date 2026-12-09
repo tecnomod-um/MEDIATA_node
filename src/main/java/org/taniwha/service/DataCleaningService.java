@@ -13,12 +13,17 @@ import org.taniwha.dto.CleaningValidationResponseDTO;
 import org.taniwha.dto.NormalizationBoundsDTO;
 import org.taniwha.dto.NormalizationColumnStatsDTO;
 import org.taniwha.dto.NormalizationStatsResponseDTO;
+import org.taniwha.privacy.DiscoveryDatasetVersion;
 import org.taniwha.model.FileCategory;
 import org.taniwha.util.DateUtil;
 import org.taniwha.util.NumberUtil;
+import org.taniwha.util.AggregateDisclosure;
+import org.taniwha.privacy.CleaningDisclosureBlockedException;
 import org.taniwha.service.jobs.CleaningProcessingJobs;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
+import jakarta.annotation.PreDestroy;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -36,11 +41,17 @@ import java.util.stream.Collectors;
 public class DataCleaningService {
 
     private static final Logger logger = LoggerFactory.getLogger(DataCleaningService.class);
+    private static final ReentrantLock[] FILE_LOCKS = java.util.stream.IntStream.range(0, 64)
+            .mapToObj(index -> new ReentrantLock()).toArray(ReentrantLock[]::new);
 
     private final FileService fileService;
     private final DataProcessingService dataProcessingService;
     private final CleaningProcessingJobs cleaningJobs;
-    private final ExecutorService cleaningExecutor = Executors.newCachedThreadPool();
+    private final ExecutorService cleaningExecutor;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.taniwha.privacy.DiscoveryQueryLedger disclosureHistory;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.taniwha.service.cleaning.CleaningTransactionFence cleaningFence;
 
     public DataCleaningService(FileService fileService,
                                DataProcessingService dataProcessingService,
@@ -48,62 +59,65 @@ public class DataCleaningService {
         this.fileService = fileService;
         this.dataProcessingService = dataProcessingService;
         this.cleaningJobs = cleaningJobs;
+        AtomicInteger threads = new AtomicInteger();
+        this.cleaningExecutor = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(32), task -> {
+                    Thread worker = new Thread(task, "data-cleaning-" + threads.incrementAndGet());
+                    worker.setDaemon(true);
+                    return worker;
+                }, new ThreadPoolExecutor.AbortPolicy());
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        cleaningExecutor.shutdown();
+        try {
+            if (!cleaningExecutor.awaitTermination(5, TimeUnit.SECONDS)) cleaningExecutor.shutdownNow();
+        } catch (InterruptedException interrupted) {
+            cleaningExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
     }
 
     public void startCleanJob(String jobId,
                               FileCategory category,
                               String name,
                               DataCleaningOptionsDTO opts) {
-        cleaningExecutor.submit(() -> {
-            try {
-                cleaningJobs.update(jobId, 10, name, "Preparing cleaning: " + name);
-                cleanInPlaceWithProgress(jobId, category, name, opts);
-                cleaningJobs.complete(jobId, "Cleaning completed successfully.");
-            } catch (Exception e) {
-                logger.error("Cleaning job failed jobId={}", jobId, e);
-                cleaningJobs.fail(jobId, "Error cleaning file: " + (e.getMessage() == null ? "Unknown error" : e.getMessage()));
-            }
-        });
+        try {
+            cleaningExecutor.submit(() -> {
+                try {
+                    cleaningJobs.update(jobId, 10, name, "Preparing cleaning: " + name);
+                    cleanInPlaceWithProgress(jobId, category, name, opts);
+                    cleaningJobs.complete(jobId, "Cleaning completed successfully.");
+                } catch (Exception e) {
+                    logger.error("Cleaning job failed jobId={}", jobId, e);
+                    cleaningJobs.fail(jobId, "Error cleaning file: " + (e.getMessage() == null ? "Unknown error" : e.getMessage()));
+                }
+            });
+        } catch (RejectedExecutionException busy) {
+            cleaningJobs.clear(jobId);
+            throw busy;
+        }
     }
 
     public void cleanInPlaceWithProgress(String jobId,
                                          FileCategory category,
                                          String name,
                                          DataCleaningOptionsDTO opts) {
-        Objects.requireNonNull(category, "category is required");
-        String fileName = Objects.toString(name, "").trim();
-        if (fileName.isEmpty()) throw new IllegalArgumentException("name is required");
-
-        Path file = fileService.resolveExistingFilePath(category, fileName);
-
-        if (opts == null || !anyEnabled(opts)) {
-            cleaningJobs.update(jobId, 100, fileName, "No cleaning options selected.");
-            return;
-        }
-
-        cleaningJobs.update(jobId, 20, fileName, "Reading file: " + fileName);
-
-        String lower = file.getFileName().toString().toLowerCase(Locale.ROOT);
-
-        final List<Map<String, String>> records;
-        try {
-            records = dataProcessingService.extractDataFromPath(file);
-        } catch (IOException e) {
-            throw new UncheckedIOException("Failed to read file for cleaning", e);
-        }
-
-        cleaningJobs.update(jobId, 50, fileName, "Applying cleaning rules: " + fileName);
-
-        List<Map<String, String>> cleaned = applyAllCleaningOperations(records, opts);
-
-        cleaningJobs.update(jobId, 85, fileName, "Writing cleaned file: " + fileName);
-
-        writeCleanedData(file, lower, cleaned, opts);
-
-        cleaningJobs.update(jobId, 100, fileName, "Finished cleaning: " + fileName);
+        cleanFile(jobId, category, name, opts);
     }
 
     public void cleanInPlace(FileCategory category, String name, DataCleaningOptionsDTO opts) {
+        cleanFile(null, category, name, opts);
+    }
+
+    private void cleanFile(String jobId, FileCategory category, String name, DataCleaningOptionsDTO opts) {
+        try (var ignored = cleaningFence == null ? null : cleaningFence.publicAccess()) {
+            cleanFileGuarded(jobId, category, name, opts);
+        }
+    }
+
+    private void cleanFileGuarded(String jobId, FileCategory category, String name, DataCleaningOptionsDTO opts) {
         Objects.requireNonNull(category, "category is required");
         String fileName = Objects.toString(name, "").trim();
         if (fileName.isEmpty()) throw new IllegalArgumentException("name is required");
@@ -111,22 +125,96 @@ public class DataCleaningService {
         Path file = fileService.resolveExistingFilePath(category, fileName);
 
         if (opts == null || !anyEnabled(opts)) {
-            logger.debug("No cleaning options enabled; skipping {}", file);
+            if (jobId != null) cleaningJobs.update(jobId, 100, fileName, "No cleaning options selected.");
             return;
         }
 
         String lower = file.getFileName().toString().toLowerCase(Locale.ROOT);
-
-        final List<Map<String, String>> records;
+        requireSupportedFile(lower);
+        Path output = lower.endsWith(".csv") ? file : file.resolveSibling(stripExt(fileName) + "_cleaned.csv");
+        var lock = FILE_LOCKS[Math.floorMod(output.toAbsolutePath().normalize().hashCode(), FILE_LOCKS.length)];
+        lock.lock();
         try {
-            records = dataProcessingService.extractDataFromPath(file);
+            if (cleaningFence != null) cleaningFence.check();
+            if (jobId != null) cleaningJobs.update(jobId, 20, fileName, "Reading file: " + fileName);
+            Path staged = Files.createTempFile(output.toAbsolutePath().getParent(), ".cleaning-", ".csv");
+            try {
+                PreparedOutput prepared = prepareOutput(file, staged, opts, category == FileCategory.DATASETS);
+                if (jobId != null) cleaningJobs.update(jobId, 85, fileName, "Writing cleaned file: " + fileName);
+                if (cleaningFence != null) cleaningFence.check();
+                if (prepared.outputVersion() != null) installPrepared(file, staged, output, prepared,
+                        UUID.randomUUID().toString(), category == FileCategory.DATASETS);
+            } finally { Files.deleteIfExists(staged); }
+            if (jobId != null) cleaningJobs.update(jobId, 100, fileName, "Finished cleaning: " + fileName);
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to read file for cleaning", e);
+        } finally {
+            lock.unlock();
         }
+    }
 
-        List<Map<String, String>> cleaned = applyAllCleaningOperations(records, opts);
+    public record PreparedOutput(int inputRows, int[] retainedRows, int[] changedRows, String sourceVersion, String outputVersion) {
+        public PreparedOutput { retainedRows = retainedRows.clone(); changedRows = changedRows == null ? new int[0] : changedRows.clone(); }
+        @Override public int[] retainedRows() { return retainedRows.clone(); }
+        @Override public int[] changedRows() { return changedRows.clone(); }
+    }
 
-        writeCleanedData(file, lower, cleaned, opts);
+    public PreparedOutput prepareOutput(Path source, Path staged, DataCleaningOptionsDTO opts, boolean dataset) throws IOException {
+        if (opts == null || !anyEnabled(opts)) throw new IllegalArgumentException("At least one cleaning option is required.");
+        String version = org.taniwha.privacy.DiscoveryDatasetVersion.fingerprint(source);
+        if (dataset && disclosureHistory != null) disclosureHistory.begin(source);
+        List<Map<String,String>> rows = dataProcessingService.extractDataFromPath(source);
+        var identities = new IdentityHashMap<Map<String,String>,Integer>();
+        byte[][] before = new byte[rows.size()][];
+        for (int index = 0; index < rows.size(); index++) {
+            identities.put(rows.get(index), index); before[index] = rowFingerprint(rows.get(index));
+        }
+        List<Map<String,String>> cleaned = applyAllCleaningOperations(rows, opts);
+        int[] retained = cleaned.stream().mapToInt(row -> {
+            Integer identity = identities.get(row);
+            if (identity == null) throw new IllegalStateException("Cleaning changed row identity; privacy lineage cannot be preserved.");
+            return identity;
+        }).toArray();
+        var changed = new ArrayList<Integer>();
+        for (Map<String,String> row : cleaned) {
+            int identity = identities.get(row);
+            if (!Arrays.equals(before[identity], rowFingerprint(row))) changed.add(identity);
+        }
+        int[] changedRows = changed.stream().mapToInt(Integer::intValue).toArray();
+        if (!org.taniwha.privacy.DiscoveryDatasetVersion.fingerprint(source).equals(version))
+            throw new IllegalArgumentException("The dataset changed while cleaning was being prepared. Retry the operation.");
+        List<String> headers = rows.isEmpty() ? List.of() : new ArrayList<>(rows.get(0).keySet());
+        if (cleaned.isEmpty() && (!opts.isFilterRows() || headers.isEmpty()))
+            return new PreparedOutput(rows.size(), retained, changedRows, version, null);
+        writeCsvAtomically(staged, cleaned, opts, headers);
+        return new PreparedOutput(rows.size(), retained, changedRows, version, org.taniwha.privacy.DiscoveryDatasetVersion.fingerprint(staged));
+    }
+
+    public void installPrepared(Path source, Path staged, Path output, PreparedOutput prepared, String transaction, boolean dataset) throws IOException {
+        if (!org.taniwha.privacy.DiscoveryDatasetVersion.fingerprint(staged).equals(prepared.outputVersion()))
+            throw new IllegalStateException("Prepared cleaning output changed; publication is blocked.");
+        if (!org.taniwha.privacy.DiscoveryDatasetVersion.fingerprint(source).equals(prepared.sourceVersion()))
+            throw new IllegalArgumentException("The dataset changed after cleaning was prepared.");
+        if (dataset && disclosureHistory != null) {
+            disclosureHistory.installCleanedVersion(source, prepared.sourceVersion(), prepared.inputRows(), prepared.retainedRows(), prepared.changedRows(),
+                    output, staged, transaction, () -> installAtomically(staged, output));
+        } else installAtomically(staged, output);
+    }
+
+    private static final com.fasterxml.jackson.databind.ObjectMapper ROW_JSON = new com.fasterxml.jackson.databind.ObjectMapper();
+    private byte[] rowFingerprint(Map<String,String> row) throws IOException {
+        try { return java.security.MessageDigest.getInstance("SHA-256").digest(ROW_JSON.writeValueAsBytes(new TreeMap<>(row))); }
+        catch (java.security.NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
+    }
+
+    public static void installAtomically(Path staged, Path output) throws IOException {
+        Path temporary = Files.createTempFile(output.toAbsolutePath().getParent(), ".install-", ".tmp");
+        try {
+            Files.copy(staged, temporary, StandardCopyOption.REPLACE_EXISTING);
+            try (var channel = java.nio.channels.FileChannel.open(temporary, StandardOpenOption.WRITE)) { channel.force(true); }
+            Files.move(temporary, output, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            org.taniwha.util.DurableFiles.forceDirectory(output.toAbsolutePath().getParent());
+        } finally { Files.deleteIfExists(temporary); }
     }
 
     public CleaningValidationResponseDTO validateCleaning(FileCategory category,
@@ -141,12 +229,13 @@ public class DataCleaningService {
 
         Path file = fileService.resolveExistingFilePath(category, fileName);
         String lowerFileName = file.getFileName().toString().toLowerCase(Locale.ROOT);
-        if (!lowerFileName.endsWith(".csv") && !lowerFileName.endsWith(".xlsx") && !lowerFileName.endsWith(".xls")) {
-            throw new IllegalArgumentException("Unsupported file type for cleaning: " + file.getFileName());
-        }
+        requireSupportedFile(lowerFileName);
 
         final List<Map<String, String>> records;
+        final String sourceVersion;
         try {
+            sourceVersion = org.taniwha.privacy.DiscoveryDatasetVersion.fingerprint(file);
+            if (category == FileCategory.DATASETS && disclosureHistory != null) disclosureHistory.begin(file);
             records = dataProcessingService.extractDataFromPath(file);
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to read file for cleaning validation", e);
@@ -156,8 +245,13 @@ public class DataCleaningService {
         List<Map<String, String>> cleaned = applyAllCleaningOperations(records, opts);
         resolveOutputDelimiter(opts);
         resolveOutputDecimalSeparator(opts);
-        int outputColumns = cleaned.isEmpty() ? 0 : cleaned.get(0).size();
-        return new CleaningValidationResponseDTO(true, inputRows, cleaned.size(), outputColumns);
+        int outputColumns = cleaned.isEmpty() ? (records.isEmpty() ? 0 : records.get(0).size())
+                : (int) cleaned.stream().flatMap(row -> row.keySet().stream()).distinct().count();
+        try {
+            if (!sourceVersion.equals(org.taniwha.privacy.DiscoveryDatasetVersion.fingerprint(file)))
+                throw new IllegalArgumentException("Dataset changed during validation. Retry the complete selection.");
+        } catch (IOException failure) { throw new UncheckedIOException("Could not verify dataset version", failure); }
+        return new CleaningValidationResponseDTO(true, inputRows, cleaned.size(), outputColumns, opts.isFilterRows(), sourceVersion);
     }
 
     public NormalizationStatsResponseDTO getNormalizationStats(FileCategory category,
@@ -170,7 +264,9 @@ public class DataCleaningService {
 
         Path file = fileService.resolveExistingFilePath(category, fileName);
         final List<Map<String, String>> records;
+        final String version;
         try {
+            version = DiscoveryDatasetVersion.fingerprint(file);
             records = dataProcessingService.extractDataFromPath(file);
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to read file for normalization statistics", e);
@@ -217,7 +313,11 @@ public class DataCleaningService {
                     present, min, max, validCount, invalidCount
             ));
         }
-        return new NormalizationStatsResponseDTO(stats);
+        try {
+            if (!version.equals(DiscoveryDatasetVersion.fingerprint(file)))
+                throw new IllegalArgumentException("Dataset changed during normalization preflight. Retry the complete selection.");
+        } catch (IOException failure) { throw new UncheckedIOException("Could not verify normalization source", failure); }
+        return new NormalizationStatsResponseDTO(stats, version);
     }
 
     private List<Map<String, String>> applyOperationsBeforeStatistics(List<Map<String, String>> records,
@@ -227,19 +327,31 @@ public class DataCleaningService {
         prepared = applyTextOperations(prepared, opts);
         prepared = applyDateAndNumericOperations(prepared, opts);
         prepared = applyEmailUrlPhoneOperations(prepared, opts);
-        return applyColumnAndTypeOperations(prepared, opts);
+        prepared = applyColumnAndTypeOperations(prepared, opts);
+        validateRetainedRows(records.size(), prepared.size(), opts);
+        return prepared;
     }
 
     private List<Map<String, String>> applyAllCleaningOperations(List<Map<String, String>> records, DataCleaningOptionsDTO opts) {
         List<Map<String, String>> cleaned = applyOperationsBeforeStatistics(records, opts);
         cleaned = applyStatisticalOperations(cleaned, opts);
         cleaned = applyFuzzyMatching(cleaned, opts);
+        validateRetainedRows(records.size(), cleaned.size(), opts);
         
         return cleaned;
     }
 
+    private void validateRetainedRows(int inputRows, int outputRows, DataCleaningOptionsDTO opts) {
+        // Unlike an aggregate release, cleaning permits a small removed complement.
+        if ((opts.isFilterRows() || outputRows < inputRows)
+                && outputRows > 0 && outputRows < AggregateDisclosure.MIN_COUNT) {
+            throw new CleaningDisclosureBlockedException();
+        }
+    }
+
     private List<Map<String, String>> applyRowLevelOperations(List<Map<String, String>> records, DataCleaningOptionsDTO opts) {
         List<Map<String, String>> result = records;
+        if (opts.isFilterRows()) result = CleaningRowFilter.apply(result, opts.getRowFilter());
         
         if (opts.isRemoveEmptyRows()) result = removeEmptyRows(result);
         if (opts.isRemoveDuplicates()) result = removeDuplicates(result);
@@ -450,23 +562,6 @@ public class DataCleaningService {
         return result;
     }
 
-    private void writeCleanedData(Path file, String lowerFileName, List<Map<String, String>> cleaned, DataCleaningOptionsDTO opts) {
-        if (lowerFileName.endsWith(".csv")) {
-            writeCsvAtomically(file, cleaned, opts);
-            logger.info("Dataset cleaned in place: {}", file.getFileName());
-            return;
-        }
-
-        if (lowerFileName.endsWith(".xlsx") || lowerFileName.endsWith(".xls")) {
-            Path out = file.resolveSibling(stripExt(file.getFileName().toString()) + "_cleaned.csv");
-            writeCsvAtomically(out, cleaned, opts);
-            logger.info("Dataset cleaning output created: {} -> {}", file.getFileName(), out.getFileName());
-            return;
-        }
-
-        throw new IllegalArgumentException("Unsupported file type for cleaning: " + file.getFileName());
-    }
-
     private boolean anyEnabled(DataCleaningOptionsDTO o) {
         return o.isRemoveDuplicates() || o.isRemoveEmptyRows() || o.isStandardizeDates() 
                 || o.isStandardizeNumeric() || o.isTrimWhitespace() || o.isStandardizeCase()
@@ -480,7 +575,7 @@ public class DataCleaningService {
                 || o.isMergeColumns() || o.isRemoveRowsWithPattern() || o.isKeepOnlyNumericRows()
                 || o.isNormalizeData() || o.isStandardizeData() || o.isBinData()
                 || o.isExtractDateComponents() || o.isRoundDecimals() || o.isMergeSimilarValues()
-                || o.isStandardizeCsvFormat();
+                || o.isStandardizeCsvFormat() || o.isFilterRows();
     }
 
     private Set<String> extractNumericColumns(DataCleaningOptionsDTO opts) {
@@ -512,32 +607,36 @@ public class DataCleaningService {
         return (i >= 0) ? name.substring(0, i) : name;
     }
 
-    private void writeCsvAtomically(Path target, List<Map<String, String>> rows, DataCleaningOptionsDTO opts) {
-        if (rows == null || rows.isEmpty()) {
+    private void requireSupportedFile(String name) {
+        if (!name.endsWith(".csv") && !name.endsWith(".xlsx")) {
+            throw new IllegalArgumentException("Cleaning supports CSV and XLSX files only.");
+        }
+    }
+
+    private void writeCsvAtomically(Path target, List<Map<String, String>> rows, DataCleaningOptionsDTO opts, List<String> fallbackHeaders) {
+        if (rows == null || (rows.isEmpty() && fallbackHeaders.isEmpty())) {
             logger.debug("Cleaning produced 0 rows; leaving file unchanged: {}", target);
             return;
         }
 
-        List<String> headers = new ArrayList<>(rows.get(0).keySet());
-
-        Path dir = target.getParent();
-        try {
-            if (dir != null) Files.createDirectories(dir);
-        } catch (IOException e) {
-            throw new UncheckedIOException("Failed to create output directory", e);
-        }
-
-        Path tmp = (dir == null)
-                ? Paths.get(target.getFileName().toString() + ".tmp")
-                : dir.resolve(target.getFileName().toString() + ".tmp");
+        List<String> headers = rows.isEmpty() ? fallbackHeaders : rows.stream().flatMap(row -> row.keySet().stream())
+                .collect(Collectors.collectingAndThen(Collectors.toCollection(LinkedHashSet::new), ArrayList::new));
 
         char outputDelimiter = resolveOutputDelimiter(opts);
         char outputDecimalSeparator = resolveOutputDecimalSeparator(opts);
-
         CSVFormat fmt = CSVFormat.newFormat(outputDelimiter)
                 .withHeader(headers.toArray(new String[0]))
                 .withQuote('"')
                 .withRecordSeparator(System.lineSeparator());
+
+        Path dir = target.toAbsolutePath().getParent();
+        final Path tmp;
+        try {
+            Files.createDirectories(dir);
+            tmp = Files.createTempFile(dir, target.getFileName() + ".clean-", ".tmp");
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to create output directory", e);
+        }
 
         try (BufferedWriter w = Files.newBufferedWriter(tmp, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
              CSVPrinter p = new CSVPrinter(w, fmt)) {

@@ -22,6 +22,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 class DataCleaningServiceTest {
+    @org.junit.jupiter.api.io.TempDir Path temporary;
 
     private DataCleaningService svc;
     private FileService fileService;
@@ -1107,7 +1108,7 @@ class DataCleaningServiceTest {
 
     @Test
     void getNormalizationStats_returnsAggregatesWithoutRows() throws Exception {
-        Path source = Path.of("stats.csv");
+        Path source = java.nio.file.Files.createFile(temporary.resolve("stats.csv"));
         when(fileService.resolveExistingFilePath(org.taniwha.model.FileCategory.DATASETS, "stats.csv"))
                 .thenReturn(source);
         when(dataProcessingService.extractDataFromPath(source)).thenReturn(new ArrayList<>(List.of(
@@ -1130,7 +1131,7 @@ class DataCleaningServiceTest {
 
     @Test
     void getNormalizationStats_allNumericModeDiscoversEveryColumn() throws Exception {
-        Path source = Path.of("all-stats.csv");
+        Path source = java.nio.file.Files.createFile(temporary.resolve("all-stats.csv"));
         when(fileService.resolveExistingFilePath(org.taniwha.model.FileCategory.DATASETS, "all-stats.csv"))
                 .thenReturn(source);
         when(dataProcessingService.extractDataFromPath(source)).thenReturn(new ArrayList<>(List.of(
@@ -1151,12 +1152,17 @@ class DataCleaningServiceTest {
 
     @Test
     void validateCleaning_dryRunsTheCompletePipeline() throws Exception {
-        Path source = Path.of("validate.csv");
+        Path source = java.nio.file.Files.createFile(temporary.resolve("validate.csv"));
         when(fileService.resolveExistingFilePath(org.taniwha.model.FileCategory.DATASETS, "validate.csv"))
                 .thenReturn(source);
         when(dataProcessingService.extractDataFromPath(source)).thenReturn(new ArrayList<>(List.of(
                 new LinkedHashMap<>(Map.of("age", "20")),
-                new LinkedHashMap<>(Map.of("age", "20"))
+                new LinkedHashMap<>(Map.of("age", "20")),
+                new LinkedHashMap<>(Map.of("age", "21")),
+                new LinkedHashMap<>(Map.of("age", "22")),
+                new LinkedHashMap<>(Map.of("age", "23")),
+                new LinkedHashMap<>(Map.of("age", "24")),
+                new LinkedHashMap<>(Map.of("age", "25"))
         )));
         DataCleaningOptionsDTO options = new DataCleaningOptionsDTO();
         options.setRemoveDuplicates(true);
@@ -1166,14 +1172,14 @@ class DataCleaningServiceTest {
         );
 
         assertThat(response.isValid()).isTrue();
-        assertThat(response.getInputRows()).isEqualTo(2);
-        assertThat(response.getOutputRows()).isEqualTo(1);
+        assertThat(response.getInputRows()).isEqualTo(7);
+        assertThat(response.getOutputRows()).isEqualTo(6);
         assertThat(response.getOutputColumns()).isEqualTo(1);
     }
 
     @Test
     void validateCleaning_rejectsInvalidOutputSettingsBeforeWriting() throws Exception {
-        Path source = Path.of("validate.csv");
+        Path source = java.nio.file.Files.createFile(temporary.resolve("validate.csv"));
         when(fileService.resolveExistingFilePath(org.taniwha.model.FileCategory.DATASETS, "validate.csv"))
                 .thenReturn(source);
         when(dataProcessingService.extractDataFromPath(source)).thenReturn(new ArrayList<>(List.of(

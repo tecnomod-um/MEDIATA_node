@@ -35,6 +35,23 @@ public class FileCleaningController {
         this.cleaningJobs = cleaningJobs;
     }
 
+    @ExceptionHandler(IllegalArgumentException.class)
+    public ResponseEntity<Map<String, String>> invalidCleaningOptions(IllegalArgumentException exception) {
+        return ResponseEntity.unprocessableEntity().body(Map.of("message", java.util.Objects.toString(exception.getMessage(), "Invalid cleaning options.")));
+    }
+
+    @ExceptionHandler({org.springframework.http.converter.HttpMessageNotReadableException.class,
+            org.springframework.web.bind.MissingServletRequestParameterException.class,
+            org.springframework.web.method.annotation.MethodArgumentTypeMismatchException.class})
+    public ResponseEntity<Map<String, String>> malformedCleaningRequest() {
+        return ResponseEntity.badRequest().body(Map.of("message", "Invalid cleaning request. Check the filter types, operators and values."));
+    }
+
+    @ExceptionHandler(java.util.concurrent.RejectedExecutionException.class)
+    public ResponseEntity<Map<String, String>> cleaningCapacityExceeded() {
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of("message", "The node is busy. Please retry cleaning shortly."));
+    }
+
     @Operation(summary = "Clean a file synchronously")
     @PostMapping("/clean")
     public ResponseEntity<Void> cleanFile(

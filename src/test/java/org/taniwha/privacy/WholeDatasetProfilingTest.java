@@ -93,12 +93,13 @@ class WholeDatasetProfilingTest {
         });
     }
 
-    @Test void wholeFilesDoNotDependOnQueryHistoryAndFilteredSelectionsStillDo() throws Exception {
+    @Test void wholeAndFilteredProfilesBothRequireIntactVersionHistory() throws Exception {
         open("Age,Group\n" + "20,A\n".repeat(6) + "30,B\n".repeat(6));
         Files.writeString(base.resolve("discovery-privacy/registry.json"), "unavailable history");
         var result = analytics.processSingleFileOnDisk("source.csv");
-        assertThat(result.getContinuousFeatures()).hasSize(1);
-        assertThat(result.getCategoricalFeatures()).hasSize(1);
+        assertThat(result.isDisclosureWithheld()).isTrue();
+        assertThat(result.getContinuousFeatures()).isEmpty();
+        assertThat(result.getCategoricalFeatures()).isEmpty();
         var filtered = analytics.filterDataByName("source.csv", Map.of("operator", "AND", "conditions", Map.of("Age", Map.of(
                 "conditions", List.of(Map.of("type", "less", "filterType", "continuous", "value", 25)), "operators", List.of()))));
         assertThat(filtered.isDisclosureWithheld()).isTrue();

@@ -60,7 +60,7 @@ class DataCleaningServiceIntegrationTest {
 
     @Test
     void startCleanJob_removeDuplicates_completesWithDoneState() throws Exception {
-        createDatasetFile("dup.csv", "a;b\n1;x\n1;x\n2;y\n");
+        createDatasetFile("dup.csv", "a;b\n1;x\n1;x\n2;y\n3;z\n4;u\n5;v\n6;w\n");
 
         DataCleaningOptionsDTO opts = new DataCleaningOptionsDTO();
         opts.setRemoveDuplicates(true);

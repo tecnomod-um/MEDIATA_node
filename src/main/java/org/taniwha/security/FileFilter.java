@@ -16,6 +16,8 @@ import java.nio.file.Path;
 
 @Component
 public class FileFilter {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.taniwha.service.cleaning.CleaningTransactionFence cleaningFence;
 
     private static final Logger logger = LoggerFactory.getLogger(FileFilter.class);
     private static final int QUICK_SCAN_BYTES = 4 * 1024;
@@ -27,6 +29,7 @@ public class FileFilter {
     }
 
     public void validate(Path path) {
+        if (cleaningFence != null) cleaningFence.check();
         if (path == null || isFileInvalid(path)) {
             throw new InvalidFileException("Dangerous server file: " + (path != null ? path : "null"));
         }

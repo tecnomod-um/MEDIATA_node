@@ -131,6 +131,18 @@ public class JwtTokenUtil {
         }
     }
 
+    public boolean isCleaningTransactionToken(String token, String path) {
+        try {
+            Claims claims = getAllClaimsFromToken(token);
+            return path.matches("/api/files/clean/transactions/[0-9a-f-]{36}/(prepare|apply|commit|abort|status)")
+                    && "cleaning_transaction".equals(claims.get("token_use", String.class))
+                    && "mediata-orchestrator".equals(claims.getIssuer())
+                    && claims.getAudience() != null && claims.getAudience().contains(nodeId.replaceAll("/+$", ""))
+                    && path.equals(claims.get("operation_path", String.class)) && claims.getSubject() != null
+                    && claims.getExpiration() != null && claims.getExpiration().after(new Date());
+        } catch (RuntimeException invalid) { return false; }
+    }
+
     private String doGenerateToken(Map<String, Object> claims, String subject) {
         return Jwts.builder()
                 .claims(claims)

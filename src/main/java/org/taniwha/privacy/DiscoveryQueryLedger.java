@@ -24,6 +24,8 @@ public class DiscoveryQueryLedger {
     private final ObjectMapper mapper = new ObjectMapper();
     private final Path datasets, directory, registryFile;
     private final boolean enabled;
+    @Autowired(required = false)
+    private org.taniwha.service.cleaning.CleaningTransactionFence cleaningFence;
 
     public DiscoveryQueryLedger(String basePath) throws IOException {
         this(basePath, true);
@@ -54,6 +56,7 @@ public class DiscoveryQueryLedger {
     }
 
     public DiscoveryDatasetVersion begin(Path path) {
+        if (cleaningFence != null) cleaningFence.check();
         if (!enabled) return null;
         try {
             Path real = checkedPath(path);
@@ -61,7 +64,11 @@ public class DiscoveryQueryLedger {
             String key = pathKey(real), content = digest(real);
             return locked(() -> {
                 DiscoveryLedgerRegistry registry = readRegistry();
-                String previous = registry.paths().put(key, content);
+                String previous = registry.paths().get(key);
+                if (previous != null && (previous.matches("[0-9a-f]{64}") || registry.initialised().contains(previous)) && !content.equals(previous)
+                        && !Files.exists(transition(key, previous, content))
+                        && !Files.exists(transition(key, content, previous))) throw blocked("untracked-dataset-modification");
+                registry.paths().put(key, content);
                 if (!content.equals(previous)) {
                     write(registryFile, registry);
                     logger.info("Discovery dataset version recorded: pathId={} previous={} current={}", key, previous, content);
@@ -72,6 +79,7 @@ public class DiscoveryQueryLedger {
     }
 
     public <T> T release(DiscoveryDatasetVersion version, int rows, BitSet selected, Function<CohortPartition, T> action) {
+        if (cleaningFence != null) cleaningFence.check();
         // Do not distinguish an absent cohort from a protected one-to-five-record cohort.
         if (selected.cardinality() < org.taniwha.util.AggregateDisclosure.MIN_COUNT) throw blocked("cohort-below-minimum");
         if (version == null) {
@@ -80,28 +88,137 @@ public class DiscoveryQueryLedger {
         }
         try {
             return locked(() -> {
+                if (cleaningFence != null) cleaningFence.check();
                 DiscoveryLedgerRegistry registry = readRegistry();
+                if (Files.exists(directory.resolve("blocked-" + version.contentKey()))) throw blocked("inherited-history-unavailable");
                 if (!Objects.equals(registry.paths().get(version.pathKey()), version.contentKey())
                         || !digest(version.path()).equals(version.contentKey())) throw blocked("dataset-changed-during-analysis");
-                Path stateFile = directory.resolve(version.contentKey() + ".json");
-                int[] labels;
-                if (Files.exists(stateFile)) {
-                    DiscoveryLedgerState state = mapper.readValue(stateFile.toFile(), DiscoveryLedgerState.class);
-                    if (state.rows() != rows) throw blocked("query-history-row-count-mismatch");
-                    labels = decode(state);
-                } else {
-                    if (registry.initialised().contains(version.contentKey())) throw blocked("query-history-missing");
-                    labels = new int[rows];
-                }
-                CohortPartition partition = checkCohort(labels, selected);
+                Family family = family(version.contentKey(), rows);
+                int[] rootLabels = transformationLabels(registry, family.root(), family.rootRows());
+                CohortPartition rootPartition = checkCohort(rootLabels, expand(family, selected));
+                CohortPartition partition = new CohortPartition(project(rootPartition.labels(), family.members()));
                 T response = action.apply(partition);
+                if (!rootPartition.allow(partition.cells().stream().map(cell -> expand(family, cell)).toList()))
+                    throw blocked("query-overlaps-version-history");
                 // Detect in-place changes during calculation, before writing or returning any response.
                 if (!digest(version.path()).equals(version.contentKey())) throw blocked("dataset-changed-during-analysis");
-                write(stateFile, new DiscoveryLedgerState(rows, partition.labels()));
-                registry.initialised().add(version.contentKey()); write(registryFile, registry);
+                write(directory.resolve(family.root() + ".json"), new DiscoveryLedgerState(family.rootRows(), rootPartition.labels()));
+                registry.initialised().add(family.root()); write(registryFile, registry);
                 return response;
             });
         } catch (IOException | IllegalArgumentException e) { throw blocked("query-history-read-or-write-failed"); }
+    }
+
+    @FunctionalInterface
+    public interface Install { void run() throws IOException; }
+
+    /** Install a derived version without discarding membership partitions from earlier releases. */
+    public void installCleanedVersion(Path source, String expectedVersion, int inputRows, int[] retained, int[] changed,
+                                      Path output, Path staged, String transaction, Install install) throws IOException {
+        if (!DiscoveryDatasetVersion.fingerprint(source).equals(expectedVersion)) throw blocked("dataset-changed-before-cleaning");
+        if (!enabled) { install.run(); return; }
+        Path real = checkedPath(source);
+        Path target = output.toAbsolutePath().normalize();
+        if (!target.startsWith(datasets.toRealPath()) || Files.isSymbolicLink(target)) throw blocked("invalid-cleaning-target");
+        String child = digest(staged);
+        locked(() -> {
+            if (!digest(real).equals(expectedVersion)) throw blocked("dataset-changed-before-cleaning");
+            var registry = readRegistry();
+            Family parentFamily = family(expectedVersion, inputRows);
+            int[] parent = transformationLabels(registry, parentFamily.root(), parentFamily.rootRows());
+            int[] inherited = new int[retained.length];
+            var seen = new BitSet(inputRows);
+            for (int index = 0; index < retained.length; index++) {
+                int row = retained[index];
+                if (row < 0 || row >= inputRows || seen.get(row)) throw blocked("invalid-cleaning-lineage");
+                seen.set(row); inherited[index] = parentFamily.members()[row];
+            }
+            var modified = new BitSet(inputRows);
+            for (int row : changed) {
+                if (row < 0 || row >= inputRows || !seen.get(row)) throw blocked("invalid-modification-lineage");
+                modified.set(row);
+            }
+            CohortPartition shared = new CohortPartition(parent);
+            if (!shared.allow(List.of(expand(parentFamily, seen), expand(parentFamily, modified))))
+                Files.writeString(directory.resolve("blocked-" + child), "protected-version-difference", StandardOpenOption.CREATE, StandardOpenOption.SYNC);
+            else {
+                write(directory.resolve(parentFamily.root() + ".json"), new DiscoveryLedgerState(parentFamily.rootRows(), shared.labels()));
+                registry.initialised().add(parentFamily.root());
+            }
+            Path familyFile = directory.resolve("family-" + child + ".json");
+            Family childFamily = new Family(parentFamily.root(), parentFamily.rootRows(), inherited);
+            if (Files.exists(familyFile) && !sameFamily(mapper.readValue(familyFile.toFile(), Family.class), childFamily)
+                    || !child.equals(expectedVersion) && registry.initialised().contains(child) && !Files.exists(familyFile)) {
+                // Equal bytes reached from unrelated versions do not prove equal record identity.
+                Files.writeString(directory.resolve("blocked-" + child), "ambiguous-version-lineage", StandardOpenOption.CREATE, StandardOpenOption.SYNC);
+            } else if (!child.equals(parentFamily.root())) write(familyFile, childFamily);
+            registry.initialised().add(child);
+            String targetKey = pathKey(target);
+            String previous = registry.paths().get(targetKey);
+            // An unrelated, overwritten output has no provable row correspondence. Fail closed on subsequent disclosure.
+            if (previous != null && !previous.equals(expectedVersion) && !previous.equals(child)
+                    && registry.initialised().contains(previous)) {
+                Files.writeString(directory.resolve("blocked-" + child), "unmapped-output-history", StandardOpenOption.CREATE, StandardOpenOption.SYNC);
+            }
+            if (Files.exists(directory.resolve("blocked-" + expectedVersion)))
+                Files.writeString(directory.resolve("blocked-" + child), "inherited-protected-history", StandardOpenOption.CREATE, StandardOpenOption.SYNC);
+            write(registryFile, registry);
+            if (previous != null) write(transition(targetKey, previous, child), Map.of("transaction", transaction, "parent", expectedVersion,
+                    "output", child, "sourceRows", retained, "createdAt", java.time.Instant.now().toString()));
+            else write(directory.resolve("lineage-" + targetKey + "-" + child + ".json"), Map.of("transaction", transaction,
+                    "parent", expectedVersion, "output", child, "sourceRows", retained, "createdAt", java.time.Instant.now().toString()));
+            install.run();
+            if (!digest(target).equals(child)) throw blocked("cleaning-output-mismatch");
+            return null;
+        });
+    }
+
+    private Path transition(String pathKey, String parent, String child) {
+        return directory.resolve("lineage-" + pathKey + "-" + parent + "-" + child + ".json");
+    }
+
+    public record Family(String root, int rootRows, int[] members) { }
+
+    private Family family(String version, int rows) throws IOException {
+        Path file = directory.resolve("family-" + version + ".json");
+        if (!Files.exists(file)) return new Family(version, rows, java.util.stream.IntStream.range(0, rows).toArray());
+        Family family = mapper.readValue(file.toFile(), Family.class);
+        if (family.root() == null || !family.root().matches("[0-9a-f]{64}") || family.rootRows() < rows
+                || family.members() == null || family.members().length != rows) throw blocked("invalid-version-family");
+        BitSet seen = new BitSet(family.rootRows());
+        for (int row : family.members()) {
+            if (row < 0 || row >= family.rootRows() || seen.get(row)) throw blocked("invalid-version-membership");
+            seen.set(row);
+        }
+        return family;
+    }
+
+    private boolean sameFamily(Family first, Family second) {
+        return Objects.equals(first.root(), second.root()) && first.rootRows() == second.rootRows()
+                && Arrays.equals(first.members(), second.members());
+    }
+
+    private BitSet expand(Family family, BitSet selected) {
+        if (selected.length() > family.members().length) throw blocked("invalid-version-selection");
+        BitSet expanded = new BitSet(family.rootRows());
+        for (int row = selected.nextSetBit(0); row >= 0; row = selected.nextSetBit(row + 1)) expanded.set(family.members()[row]);
+        return expanded;
+    }
+
+    private int[] project(int[] labels, int[] members) {
+        return Arrays.stream(members).map(row -> labels[row]).toArray();
+    }
+
+    private int[] transformationLabels(DiscoveryLedgerRegistry registry, String version, int rows) throws IOException {
+        Path stateFile = directory.resolve(version + ".json");
+        if (!Files.exists(stateFile)) {
+            if (registry.initialised().contains(version)) throw blocked("query-history-missing");
+            return new int[rows];
+        }
+        DiscoveryLedgerState state = mapper.readValue(stateFile.toFile(), DiscoveryLedgerState.class);
+        if (state.rows() != rows || state.labels() == null || state.labels().length != rows
+                || Arrays.stream(state.labels()).anyMatch(label -> label < 0)) throw blocked("cleaning-history-mismatch");
+        return state.labels();
     }
 
     private CohortPartition checkCohort(int[] labels, BitSet selected) {
@@ -113,17 +230,6 @@ public class DiscoveryQueryLedger {
     private DiscoveryDisclosureBlockedException blocked(String reason) {
         logger.info("Discovery release withheld: {}", reason);
         return new DiscoveryDisclosureBlockedException();
-    }
-
-    private int[] decode(DiscoveryLedgerState state) {
-        if (state.labels() == null || state.labels().length != state.rows() || state.rows() < 0) throw blocked("invalid-query-history");
-        Map<Integer, Integer> counts = new HashMap<>();
-        for (int label : state.labels()) {
-            if (label < 0) throw blocked("invalid-query-history");
-            counts.merge(label, 1, Integer::sum);
-        }
-        if (counts.values().stream().anyMatch(count -> count < org.taniwha.util.AggregateDisclosure.MIN_COUNT)) throw blocked("invalid-query-history");
-        return state.labels();
     }
 
     private DiscoveryLedgerRegistry readRegistry() throws IOException {
@@ -162,6 +268,7 @@ public class DiscoveryQueryLedger {
                 ByteBuffer buffer = ByteBuffer.wrap(bytes); while (buffer.hasRemaining()) channel.write(buffer); channel.force(true);
             }
             Files.move(temporary, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            org.taniwha.util.DurableFiles.forceDirectory(directory);
         } finally { Files.deleteIfExists(temporary); }
     }
     private <T> T locked(LedgerOperation<T> action) throws IOException {

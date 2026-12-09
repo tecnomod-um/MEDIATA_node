@@ -9,4 +9,8 @@ import java.util.Map;
 @AllArgsConstructor
 public class NormalizationStatsResponseDTO {
     private Map<String, NormalizationColumnStatsDTO> columns;
+    private String sourceVersion;
+    public NormalizationStatsResponseDTO(Map<String, NormalizationColumnStatsDTO> columns) {
+        this(columns, null);
+    }
 }

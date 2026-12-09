@@ -18,6 +18,11 @@ public class DiscoveryDisclosureService {
     public DiscoveryDisclosureService(DiscoveryQueryLedger ledger) { this.ledger = ledger; }
     public DisclosureObservation begin(Path path) { return new DisclosureObservation(ledger.begin(path)); }
 
+    public void recordWholeDataset(DisclosureObservation observation) {
+        if (observation.rows >= AggregateDisclosure.MIN_COUNT)
+            ledger.release(observation.version, observation.rows, observation.selected, partition -> null);
+    }
+
     public AnalyticsResponseDTO release(DisclosureObservation observation, AnalyticsResponseDTO response) {
         return ledger.release(observation.version, observation.rows, observation.selected, partition -> {
             AnalyticsResponseDTO permitted = redact(response, observation, partition);

@@ -25,6 +25,17 @@ public class GlobalExceptionHandler {
         this.errorLoggingService = errorLoggingService;
     }
 
+    @ExceptionHandler(org.taniwha.service.cleaning.CleaningTransactionFence.Busy.class)
+    public ResponseEntity<java.util.Map<String, String>> cleaningTransactionBusy(RuntimeException exception) {
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(java.util.Map.of("message", exception.getMessage()));
+    }
+
+    @ExceptionHandler(org.taniwha.privacy.CleaningDisclosureBlockedException.class)
+    public ResponseEntity<java.util.Map<String,String>> handleCleaningDisclosureBlocked(
+            org.taniwha.privacy.CleaningDisclosureBlockedException exception) {
+        return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY).body(java.util.Map.of("message",exception.getMessage()));
+    }
+
     @ExceptionHandler(com.fasterxml.jackson.databind.JsonMappingException.class)
     public ResponseEntity<String> handleJsonMappingException(com.fasterxml.jackson.databind.JsonMappingException e) {
         logger.error("JSON parsing error: ", e);

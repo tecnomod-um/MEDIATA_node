@@ -84,7 +84,8 @@ public class JwtRequestFilter extends OncePerRequestFilter {
                 response.sendError(HttpServletResponse.SC_UNAUTHORIZED, "JWT Token expired");
                 return false;
             }
-            if (!jwtTokenUtil.isNodeAccessToken(jwtToken)) {
+            String path = request.getRequestURI().substring(request.getContextPath().length());
+            if (!jwtTokenUtil.isNodeAccessToken(jwtToken) && !jwtTokenUtil.isCleaningTransactionToken(jwtToken, path)) {
                 filterLogger.warn("JWT Token is not scoped for this node");
                 response.sendError(HttpServletResponse.SC_UNAUTHORIZED, "JWT Token is not a node access token");
                 return false;
