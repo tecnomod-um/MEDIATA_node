@@ -85,6 +85,81 @@ class DataCleaningServiceTest {
     }
 
     @Test
+    void removeRowsWithMissingValues_keepsOnlyCompleteRowsWithoutMutatingThem() {
+        var complete = new LinkedHashMap<>(Map.of("age", "18", "category", "NA"));
+        var nullValue = new HashMap<>(complete);
+        nullValue.put("category", null);
+        var blank = new HashMap<>(complete);
+        blank.put("category", " \t ");
+        var sparse = Map.of("age", "20");
+        assertThat(svc.removeRowsWithMissingValues(List.of(complete, nullValue, blank, sparse, Map.of())))
+                .containsExactly(complete);
+        assertThat(complete).containsEntry("category", "NA");
+    }
+
+    @Test
+    void combinedMissingAndAgeRemoval_matchesPreflightAndPreservesRowLineage() throws Exception {
+        Path source = java.nio.file.Files.writeString(temporary.resolve("combined.csv"), "age,group\n");
+        var rows = new ArrayList<Map<String, String>>();
+        for (String age : List.of("17", "17.5", "18", "18.0", "18,5", "20", "21", "22"))
+            rows.add(new LinkedHashMap<>(Map.of("age", age, "group", "A")));
+        rows.add(new LinkedHashMap<>(Map.of("age", "25", "group", " ")));
+        rows.add(new LinkedHashMap<>(Map.of("age", "", "group", "A")));
+        rows.forEach(row -> row.put("unused", ""));
+        when(fileService.resolveExistingFilePath(org.taniwha.model.FileCategory.DATASETS, "combined.csv")).thenReturn(source);
+        when(dataProcessingService.extractDataFromPath(source)).thenAnswer(call -> rows.stream()
+                .map(row -> (Map<String, String>) new LinkedHashMap<>(row)).collect(Collectors.toCollection(ArrayList::new)));
+        var options = new DataCleaningOptionsDTO();
+        options.setRemoveRowsWithMissingValues(true);
+        options.setRemoveColumns(true);
+        options.setColumnsToRemove(List.of("unused", "not present in this file"));
+        options.setFilterRows(true);
+        options.setRowFilter(new org.taniwha.dto.RowFilterOptionsDTO(
+                org.taniwha.dto.RowFilterOptionsDTO.Action.REMOVE,
+                org.taniwha.dto.RowFilterOptionsDTO.Match.ALL,
+                org.taniwha.dto.RowFilterOptionsDTO.InvalidPolicy.KEEP,
+                List.of(new org.taniwha.dto.RowFilterOptionsDTO.Rule("age",
+                        org.taniwha.dto.RowFilterOptionsDTO.Type.DECIMAL,
+                        org.taniwha.dto.RowFilterOptionsDTO.Operator.LT, List.of("18"), false, null))));
+        var validation = svc.validateCleaning(org.taniwha.model.FileCategory.DATASETS, "combined.csv", options);
+        assertThat(validation.getOutputRows()).isEqualTo(6);
+        Path staged = temporary.resolve("staged.csv");
+        var prepared = svc.prepareOutput(source, staged, options, false);
+        assertThat(prepared.retainedRows()).containsExactly(2, 3, 4, 5, 6, 7);
+        assertThat(prepared.changedRows()).containsExactly(2, 3, 4, 5, 6, 7);
+        assertThat(java.nio.file.Files.readString(staged)).contains("18.5").doesNotContain("17.5", "unused");
+        rows.remove(7);
+        assertThatThrownBy(() -> svc.validateCleaning(org.taniwha.model.FileCategory.DATASETS, "combined.csv", options))
+                .isInstanceOf(org.taniwha.privacy.CleaningDisclosureBlockedException.class);
+    }
+
+    @Test
+    void columnRemovalRejectsInvalidSettingsAndNeverRemovesEveryColumn() {
+        var rows = new ArrayList<Map<String, String>>(List.of(new HashMap<>(Map.of("Age", "18", "NIHSS ", ""))));
+        assertThatThrownBy(() -> svc.removeColumns(rows, List.of())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> svc.removeColumns(rows, List.of("Age", "NIHSS")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("at least one column");
+        assertThat(rows.get(0)).containsOnlyKeys("Age", "NIHSS ");
+        assertThat(svc.removeColumns(rows, List.of("NIHSS"))).isSameAs(rows);
+        assertThat(svc.removeRowsWithMissingValues(rows)).hasSize(1);
+        assertThat(rows.get(0)).containsOnlyKeys("Age");
+    }
+
+    @Test
+    void missingRemovalAlone_canPublishHeaderOnlyRatherThanLeaveOriginalRows() throws Exception {
+        Path source = java.nio.file.Files.writeString(temporary.resolve("missing.csv"), "age,group\n18,\n");
+        when(dataProcessingService.extractDataFromPath(source)).thenReturn(new ArrayList<>(List.of(
+                new LinkedHashMap<>(Map.of("age", "18", "group", "")))));
+        var options = new DataCleaningOptionsDTO();
+        options.setRemoveRowsWithMissingValues(true);
+        Path staged = temporary.resolve("empty.csv");
+        var prepared = svc.prepareOutput(source, staged, options, false);
+        assertThat(prepared.outputVersion()).isNotNull();
+        assertThat(prepared.retainedRows()).isEmpty();
+        assertThat(java.nio.file.Files.readAllLines(staged)).hasSize(1);
+    }
+
+    @Test
     void dedupeKey_shouldProduceDeterministicString() {
         Map<String, String> row = new HashMap<>();
         row.put("b", "B");

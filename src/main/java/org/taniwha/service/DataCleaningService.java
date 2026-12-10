@@ -184,7 +184,7 @@ public class DataCleaningService {
         if (!org.taniwha.privacy.DiscoveryDatasetVersion.fingerprint(source).equals(version))
             throw new IllegalArgumentException("The dataset changed while cleaning was being prepared. Retry the operation.");
         List<String> headers = rows.isEmpty() ? List.of() : new ArrayList<>(rows.get(0).keySet());
-        if (cleaned.isEmpty() && (!opts.isFilterRows() || headers.isEmpty()))
+        if (cleaned.isEmpty() && ((!opts.isFilterRows() && !opts.isRemoveRowsWithMissingValues()) || headers.isEmpty()))
             return new PreparedOutput(rows.size(), retained, changedRows, version, null);
         writeCsvAtomically(staged, cleaned, opts, headers);
         return new PreparedOutput(rows.size(), retained, changedRows, version, org.taniwha.privacy.DiscoveryDatasetVersion.fingerprint(staged));
@@ -351,9 +351,11 @@ public class DataCleaningService {
 
     private List<Map<String, String>> applyRowLevelOperations(List<Map<String, String>> records, DataCleaningOptionsDTO opts) {
         List<Map<String, String>> result = records;
+        if (opts.isRemoveColumns()) result = removeColumns(result, opts.getColumnsToRemove());
         if (opts.isFilterRows()) result = CleaningRowFilter.apply(result, opts.getRowFilter());
         
         if (opts.isRemoveEmptyRows()) result = removeEmptyRows(result);
+        if (opts.isRemoveRowsWithMissingValues()) result = removeRowsWithMissingValues(result);
         if (opts.isRemoveDuplicates()) result = removeDuplicates(result);
         if (opts.isRemoveRowsWithPattern()) {
             result = removeRowsWithPattern(result, opts.getRowFilterColumn(), opts.getRowFilterPattern());
@@ -575,7 +577,7 @@ public class DataCleaningService {
                 || o.isMergeColumns() || o.isRemoveRowsWithPattern() || o.isKeepOnlyNumericRows()
                 || o.isNormalizeData() || o.isStandardizeData() || o.isBinData()
                 || o.isExtractDateComponents() || o.isRoundDecimals() || o.isMergeSimilarValues()
-                || o.isStandardizeCsvFormat() || o.isFilterRows();
+                || o.isStandardizeCsvFormat() || o.isFilterRows() || o.isRemoveRowsWithMissingValues() || o.isRemoveColumns();
     }
 
     private Set<String> extractNumericColumns(DataCleaningOptionsDTO opts) {
@@ -750,6 +752,29 @@ public class DataCleaningService {
         return records.stream()
                 .filter(r -> r.values().stream().anyMatch(v -> v != null && !v.trim().isEmpty()))
                 .collect(Collectors.toList());
+    }
+
+    public List<Map<String, String>> removeRowsWithMissingValues(List<Map<String, String>> records) {
+        Set<String> columns = records.stream().flatMap(row -> row.keySet().stream()).collect(Collectors.toSet());
+        return records.stream()
+                .filter(row -> !columns.isEmpty() && columns.stream().allMatch(column -> {
+                    String value = row.get(column);
+                    return value != null && !value.isBlank();
+                }))
+                .collect(Collectors.toList());
+    }
+
+    public List<Map<String, String>> removeColumns(List<Map<String, String>> records, List<String> names) {
+        if (names == null || names.isEmpty() || names.size() > 100
+                || names.stream().anyMatch(name -> name == null || name.isBlank() || name.length() > 500))
+            throw new IllegalArgumentException("Specify 1 to 100 column names to remove, up to 500 characters each.");
+        Set<String> removed = names.stream().map(String::strip).collect(Collectors.toSet());
+        Set<String> remaining = records.stream().flatMap(row -> row.keySet().stream())
+                .filter(column -> !removed.contains(column.strip())).collect(Collectors.toSet());
+        if (!records.isEmpty() && remaining.isEmpty())
+            throw new IllegalArgumentException("Cleaning must retain at least one column.");
+        for (Map<String, String> row : records) row.keySet().removeIf(column -> removed.contains(column.strip()));
+        return records;
     }
 
     public List<Map<String, String>> standardizeDates(List<Map<String, String>> records, String outputFormat) {

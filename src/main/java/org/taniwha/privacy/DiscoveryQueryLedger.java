@@ -90,10 +90,14 @@ public class DiscoveryQueryLedger {
             return locked(() -> {
                 if (cleaningFence != null) cleaningFence.check();
                 DiscoveryLedgerRegistry registry = readRegistry();
-                if (Files.exists(directory.resolve("blocked-" + version.contentKey()))) throw blocked("inherited-history-unavailable");
                 if (!Objects.equals(registry.paths().get(version.pathKey()), version.contentKey())
                         || !digest(version.path()).equals(version.contentKey())) throw blocked("dataset-changed-during-analysis");
                 Family family = family(version.contentKey(), rows);
+                boolean cleaned = !family.root().equals(version.contentKey());
+                Path blockedVersion = directory.resolve("blocked-" + version.contentKey());
+                if (Files.exists(blockedVersion) && !(cleaned && complementOnlyBlock(blockedVersion)))
+                    throw blocked("inherited-history-unavailable");
+                if (cleaned) return releaseCleanedVersion(registry, version, rows, selected, action);
                 int[] rootLabels = transformationLabels(registry, family.root(), family.rootRows());
                 CohortPartition rootPartition = checkCohort(rootLabels, expand(family, selected));
                 CohortPartition partition = new CohortPartition(project(rootPartition.labels(), family.members()));
@@ -109,10 +113,27 @@ public class DiscoveryQueryLedger {
         } catch (IOException | IllegalArgumentException e) { throw blocked("query-history-read-or-write-failed"); }
     }
 
+    private <T> T releaseCleanedVersion(DiscoveryLedgerRegistry registry, DiscoveryDatasetVersion version,
+                                       int rows, BitSet selected, Function<CohortPartition, T> action) throws IOException {
+        // Cleaning history is retained, but removed rows are not part of this version's disclosure population.
+        String scope = "cleaned-v2-" + version.contentKey();
+        CohortPartition partition = checkCohort(transformationLabels(registry, scope, rows), selected);
+        T response = action.apply(partition);
+        if (!digest(version.path()).equals(version.contentKey())) throw blocked("dataset-changed-during-analysis");
+        write(directory.resolve(scope + ".json"), new DiscoveryLedgerState(rows, partition.labels()));
+        registry.initialised().add(scope);
+        write(registryFile, registry);
+        return response;
+    }
+
+    private boolean complementOnlyBlock(Path file) throws IOException {
+        return Files.readString(file).equals("protected-version-difference");
+    }
+
     @FunctionalInterface
     public interface Install { void run() throws IOException; }
 
-    /** Install a derived version without discarding membership partitions from earlier releases. */
+    /** Preserve modification lineage and earlier query history without treating removed rows as retained patients. */
     public void installCleanedVersion(Path source, String expectedVersion, int inputRows, int[] retained, int[] changed,
                                       Path output, Path staged, String transaction, Install install) throws IOException {
         if (!DiscoveryDatasetVersion.fingerprint(source).equals(expectedVersion)) throw blocked("dataset-changed-before-cleaning");
@@ -138,13 +159,9 @@ public class DiscoveryQueryLedger {
                 if (row < 0 || row >= inputRows || !seen.get(row)) throw blocked("invalid-modification-lineage");
                 modified.set(row);
             }
-            CohortPartition shared = new CohortPartition(parent);
-            if (!shared.allow(List.of(expand(parentFamily, seen), expand(parentFamily, modified))))
-                Files.writeString(directory.resolve("blocked-" + child), "protected-version-difference", StandardOpenOption.CREATE, StandardOpenOption.SYNC);
-            else {
-                write(directory.resolve(parentFamily.root() + ".json"), new DiscoveryLedgerState(parentFamily.rootRows(), shared.labels()));
-                registry.initialised().add(parentFamily.root());
-            }
+            if (!Files.exists(directory.resolve(parentFamily.root() + ".json")))
+                write(directory.resolve(parentFamily.root() + ".json"), new DiscoveryLedgerState(parentFamily.rootRows(), parent));
+            registry.initialised().add(parentFamily.root());
             Path familyFile = directory.resolve("family-" + child + ".json");
             Family childFamily = new Family(parentFamily.root(), parentFamily.rootRows(), inherited);
             if (Files.exists(familyFile) && !sameFamily(mapper.readValue(familyFile.toFile(), Family.class), childFamily)
@@ -160,7 +177,8 @@ public class DiscoveryQueryLedger {
                     && registry.initialised().contains(previous)) {
                 Files.writeString(directory.resolve("blocked-" + child), "unmapped-output-history", StandardOpenOption.CREATE, StandardOpenOption.SYNC);
             }
-            if (Files.exists(directory.resolve("blocked-" + expectedVersion)))
+            Path parentBlock = directory.resolve("blocked-" + expectedVersion);
+            if (Files.exists(parentBlock) && !complementOnlyBlock(parentBlock))
                 Files.writeString(directory.resolve("blocked-" + child), "inherited-protected-history", StandardOpenOption.CREATE, StandardOpenOption.SYNC);
             write(registryFile, registry);
             if (previous != null) write(transition(targetKey, previous, child), Map.of("transaction", transaction, "parent", expectedVersion,

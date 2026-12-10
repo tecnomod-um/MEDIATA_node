@@ -41,6 +41,7 @@ public class DataCleaningOptionsDTO {
     private boolean removeLineBreaks;
     
     // Missing value handling
+    private boolean removeRowsWithMissingValues;
     private boolean fillMissingValues;
     private String fillStrategy; // "mean", "median", "mode", "constant", "forward", "backward", "interpolate"
     private String fillConstantValue;
@@ -80,6 +81,8 @@ public class DataCleaningOptionsDTO {
     private String unicodeNormalization;
     
     // Column operations
+    private boolean removeColumns;
+    private List<String> columnsToRemove;
     private boolean splitColumn;
     private String columnToSplit;
     private String splitDelimiter;

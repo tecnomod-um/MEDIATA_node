@@ -21,10 +21,10 @@ final class CleaningRowFilter {
         if (options == null || options.action() == null || options.match() == null || options.invalidPolicy() == null
                 || options.rules() == null || options.rules().isEmpty() || options.rules().size() > 20)
             throw new IllegalArgumentException("Row filtering requires an action, match mode, invalid-value policy and 1 to 20 rules.");
-        var rules = options.rules().stream().map(CleaningRowFilter::compile).toList();
-        if (!rows.isEmpty()) for (var rule : rules)
-            if (rows.stream().noneMatch(row -> row.containsKey(rule.rule().column())))
-                throw new IllegalArgumentException("Row filter column not found: " + rule.rule().column());
+        var headers = new HashSet<String>();
+        for (var row : rows) headers.addAll(row.keySet());
+        var rules = options.rules().stream().map(CleaningRowFilter::compile)
+                .map(rule -> rows.isEmpty() ? rule : bindColumn(rule, headers)).toList();
         var output = new ArrayList<Map<String,String>>();
         int rowNumber = 1;
         for (var row : rows) {
@@ -53,10 +53,23 @@ final class CleaningRowFilter {
         return output;
     }
 
+    private static Compiled bindColumn(Compiled compiled, Set<String> headers) {
+        Rule rule = compiled.rule();
+        var candidates = new LinkedHashSet<String>();
+        candidates.add(rule.column()); candidates.addAll(rule.alternativeColumns());
+        var matches = candidates.stream().filter(headers::contains).toList();
+        if (matches.isEmpty()) throw new IllegalArgumentException("Row filter column not found: " + rule.column());
+        if (matches.size() > 1) throw new IllegalArgumentException("Row filter matches multiple columns. Use unambiguous column names for this dataset.");
+        return new Compiled(new Rule(matches.get(0), rule.type(), rule.operator(), rule.values(), rule.ignoreCase(), rule.dateFormat()), compiled.matches());
+    }
+
     private static Compiled compile(Rule rule) {
         if (rule == null || rule.column() == null || rule.column().isBlank() || rule.column().length() > 500
                 || rule.type() == null || rule.operator() == null)
             throw new IllegalArgumentException("Every row filter requires a column, type and operator.");
+        if (rule.alternativeColumns().size() > 20 || rule.alternativeColumns().stream()
+                .anyMatch(column -> column.isBlank() || column.length() > 500))
+            throw new IllegalArgumentException("Use at most 20 nonblank alternative column names, up to 500 characters each.");
         var operator = rule.operator();
         boolean missing = operator == Operator.IS_MISSING || operator == Operator.IS_NOT_MISSING;
         boolean set = operator == Operator.IN || operator == Operator.NOT_IN;

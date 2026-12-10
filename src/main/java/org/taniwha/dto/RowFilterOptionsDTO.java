@@ -12,9 +12,13 @@ public record RowFilterOptionsDTO(Action action, Match match, InvalidPolicy inva
     public enum Type { INTEGER, DECIMAL, CATEGORY, DATE }
     public enum Operator { EQ, NE, LT, LTE, GT, GTE, BETWEEN, NOT_BETWEEN, IN, NOT_IN, IS_MISSING, IS_NOT_MISSING }
     public record Rule(String column, Type type, Operator operator, List<String> values,
-                       boolean ignoreCase, String dateFormat) {
+                       boolean ignoreCase, String dateFormat, List<String> alternativeColumns) {
+        public Rule(String column, Type type, Operator operator, List<String> values, boolean ignoreCase, String dateFormat) {
+            this(column, type, operator, values, ignoreCase, dateFormat, List.of());
+        }
         public Rule {
             values = values == null ? null : List.copyOf(values);
+            alternativeColumns = alternativeColumns == null ? List.of() : List.copyOf(alternativeColumns);
         }
     }
 }

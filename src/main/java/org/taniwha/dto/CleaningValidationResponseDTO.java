@@ -6,6 +6,9 @@ import lombok.Getter;
 @Getter
 @AllArgsConstructor
 public class CleaningValidationResponseDTO {
+    public int getColumnRemovalVersion() { return 1; }
+    public int getMissingValueRemovalVersion() { return 1; }
+    public int getRowFilterColumnAliasesVersion() { return 1; }
     private boolean valid;
     private int inputRows;
     private int outputRows;

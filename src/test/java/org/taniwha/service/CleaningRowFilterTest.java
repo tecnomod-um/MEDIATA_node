@@ -9,6 +9,25 @@ import static org.assertj.core.api.Assertions.*;
 import static org.taniwha.dto.RowFilterOptionsDTO.*;
 
 class CleaningRowFilterTest {
+    @Test void oneNumericRuleResolvesExplicitAgeColumnsAcrossDatasets() {
+        var shared = new RowFilterOptionsDTO(Action.REMOVE, Match.ALL, InvalidPolicy.FAIL,
+                List.of(new Rule("Age at injury", Type.DECIMAL, Operator.LT, List.of("18"), false, null,
+                        List.of("AGEINJURY", "Age in years"))));
+        for (String column : List.of("Age at injury", "AGEINJURY", "Age in years")) {
+            var rows = List.of(Map.of(column,"17"), Map.of(column,"17.999"), Map.of(column,"18"),
+                    Map.of(column,"18.0"), Map.of(column,"18,5"), Map.of(column,"25"));
+            assertThat(CleaningRowFilter.apply(rows, shared)).containsExactlyElementsOf(rows.subList(2,6));
+        }
+    }
+    @Test void alternateColumnNamesCannotSilentlyChooseBetweenTwoAgeFields() {
+        var options = new RowFilterOptionsDTO(Action.REMOVE, Match.ALL, InvalidPolicy.KEEP,
+                List.of(new Rule("Age at injury", Type.DECIMAL, Operator.LT, List.of("18"), false, null,
+                        List.of("Age in years"))));
+        assertThatThrownBy(() -> CleaningRowFilter.apply(List.of(Map.of("Age at injury","17","Age in years","25")),options))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("multiple columns");
+        assertThatThrownBy(() -> CleaningRowFilter.apply(List.of(Map.of("Unknown age","17")),options))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("not found");
+    }
     Rule rule(Type type, Operator operator, String... values) {
         return new Rule("Age",type,operator,List.of(values),false,"DD/MM/YYYY");
     }
